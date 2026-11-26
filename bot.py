@@ -443,38 +443,14 @@ def get_template(context) -> str:
 
 
 async def format_listing(context, raw: str) -> str:
-    key = get_api_key(context)
-    if not key:
-        raise RuntimeError("no_key")
     system = FORMAT_RULES + "\n\nЗРАЗОК ОФОРМЛЕННЯ:\n" + get_template(context)
     if "Контакти для зв" in text_of(get_template(context)):
         system += "\n\n(Блок контактів зі зразка не повторюй — його додасть бот.)"
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": FORMAT_MODEL,
-                "max_tokens": 1500,
-                "system": system,
-                "messages": [
-                    {"role": "user", "content": "Сирий текст оголошення:\n\n" + EXAMPLE_SOURCE},
-                    {"role": "assistant", "content": DEFAULT_TEMPLATE},
-                    {"role": "user", "content": "Сирий текст оголошення:\n\n" + raw},
-                ],
-            },
-        )
-    if r.status_code != 200:
-        raise RuntimeError(f"API {r.status_code}: {r.text[:200]}")
-    data = r.json()
-    text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
-    if not text:
-        raise RuntimeError("порожня відповідь")
-    return text
+    return await call_claude(context, system, [
+        {"role": "user", "content": "Сирий текст оголошення:\n\n" + EXAMPLE_SOURCE},
+        {"role": "assistant", "content": DEFAULT_TEMPLATE},
+        {"role": "user", "content": "Сирий текст оголошення:\n\n" + raw},
+    ])
 
 
 async def format_to_fit(context, raw: str) -> str:
@@ -534,6 +510,9 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "Вибачте, цей бот лише для адміністраторів групи.\n"
             f"Ваш Telegram ID: {user.id}"
         )
+        return
+
+    if await handle_adapt_input(update, context):
         return
 
     now = time.time()
@@ -652,6 +631,8 @@ async def show_draft_prompt(context: ContextTypes.DEFAULT_TYPE):
     ], [
         InlineKeyboardButton("➕ Додати фото", callback_data="photos_add"),
         InlineKeyboardButton("🔄 Замінити фото", callback_data="photos_replace"),
+    ], [
+        InlineKeyboardButton("🎯 Адаптувати під правила іншої групи", callback_data="ad:draft"),
     ]]
     if draft.get("final") and not draft.get("locked"):
         buttons.append([InlineKeyboardButton("📄 Опублікувати оригінал без змін", callback_data="publish_raw")])
@@ -775,9 +756,326 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 lines.append("ℹ️ Закріпленого списку в групі ще нема — створіть його командою /index")
         else:
             lines.append("⚠️ Ціну не знайшла, тож у список не додала.")
+        remember_last_listing(context, draft)
+        await save_state(context)
         lines.append("\nМожна надсилати наступне оголошення.")
-        await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
-                                      disable_web_page_preview=True)
+        await query.edit_message_text(
+            "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🎯 Адаптувати під правила іншої групи", callback_data="ad:last")]]),
+        )
+
+
+# ── Адаптація оголошення під правила іншої групи ─────────────────────────────
+# Олена натискає «🎯 Адаптувати під правила групи» (у чернетці або після публікації)
+# або пише /adapt → вставляє правила групи → бот переписує оголошення під них →
+# показує результат → можна опублікувати в Telegram-групу (якщо там є бот)
+# або взяти готовий текст для Facebook / WhatsApp / інших груп.
+
+ADAPT_RULES = """Ти допомагаєш рієлторці Олені з Бенідорма публікувати оголошення про нерухомість у різних групах
+(Telegram, Facebook, WhatsApp). У кожної групи свої правила. Твоє завдання — адаптувати готове оголошення
+під правила конкретної групи.
+
+Як працювати:
+- Суворо дотримуйся правил групи: мова, довжина, формат заголовка, обов'язкові хештеги чи слова,
+  заборона емодзі / посилань / контактів, формат ціни, кількість фото, обов'язкові поля тощо.
+- Зберігай усі факти з оголошення. НІЧОГО не вигадуй: якщо правила вимагають поле, якого в оголошенні немає
+  (номер ліцензії, точна адреса, рік будівлі тощо) — не вигадуй його, а напиши про це в notes.
+- Мова: якщо правила вимагають певну мову — пиши нею. Інакше залишай мову оголошення.
+- Стиль простий і живий, без рекламних слів на кшталт «неймовірний», «розкішний».
+- Контакти Олени залишай, якщо правила не забороняють. Якщо заборонені посилання — залиш номер телефону
+  без посилань. Якщо заборонені будь-які контакти в пості — прибери їх і напиши в notes, як група радить
+  зв'язуватися (наприклад, «пишіть у коментарях»), якщо це сказано в правилах.
+- Якщо правила обмежують кількість фото — вкажи це в max_photos.
+
+Відповідай ЛИШЕ JSON-об'єктом без пояснень довкола:
+{"text": "готовий текст поста", "max_photos": число або null,
+ "notes": ["коротко українською: що змінено під правила і що Олені треба зробити самій"]}"""
+
+TARGET_RE = re.compile(r"(?:https?://)?(?:t\.me/|telegram\.me/|@)([A-Za-z][A-Za-z0-9_]{3,31})|(-100\d{6,})")
+
+
+async def call_claude(context, system: str, messages: list, max_tokens: int = 1500) -> str:
+    key = get_api_key(context)
+    if not key:
+        raise RuntimeError("no_key")
+    async with httpx.AsyncClient(timeout=90) as client:
+        r = await client.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json={"model": FORMAT_MODEL, "max_tokens": max_tokens,
+                  "system": system, "messages": messages},
+        )
+    if r.status_code != 200:
+        raise RuntimeError(f"API {r.status_code}: {r.text[:200]}")
+    data = r.json()
+    text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
+    if not text:
+        raise RuntimeError("порожня відповідь")
+    return text
+
+
+def parse_adapt_answer(answer: str) -> dict:
+    try:
+        start, end = answer.index("{"), answer.rindex("}") + 1
+        data = json.loads(answer[start:end])
+        text = str(data.get("text") or "").strip()
+        if not text:
+            raise ValueError
+        mp = data.get("max_photos")
+        mp = int(mp) if isinstance(mp, (int, float, str)) and str(mp).strip().isdigit() else None
+        notes = [str(n) for n in (data.get("notes") or []) if str(n).strip()]
+        return {"text": text, "max_photos": mp, "notes": notes}
+    except Exception:
+        return {"text": answer.strip(), "max_photos": None, "notes": []}
+
+
+async def adapt_listing(context, listing_text: str, rules: str) -> dict:
+    answer = await call_claude(context, ADAPT_RULES, [{
+        "role": "user",
+        "content": f"ПРАВИЛА ГРУПИ:\n{rules}\n\nОГОЛОШЕННЯ:\n{listing_text}",
+    }], max_tokens=2500)
+    return parse_adapt_answer(answer)
+
+
+def draft_as_listing(draft: dict):
+    if not draft or (not draft.get("media") and not draft.get("plain")):
+        return None
+    text = with_footer(draft["final"], as_html=False) if draft.get("final") else draft["plain"]
+    return {"media": list(draft["media"]), "text": text}
+
+
+def remember_last_listing(context, draft: dict):
+    listing = draft_as_listing(dict(draft, use_raw=False))
+    if draft.get("use_raw") and listing:
+        listing["text"] = draft["plain"]
+    if listing:
+        context.bot_data["state"]["last_listing"] = {
+            "media": [list(m) for m in listing["media"][:10]], "text": listing["text"],
+        }
+
+
+async def send_plain_post(context, chat_id, media: list, text: str) -> list:
+    """Пост без HTML-розмітки: альбом з підписом або текст. Повертає надіслані повідомлення."""
+    media = media[:10]
+    fits = bool(text) and len(text) <= CAPTION_LIMIT
+    sent = []
+    if not media:
+        sent.append(await context.bot.send_message(chat_id, text, disable_web_page_preview=True))
+        return sent
+    if len(media) == 1:
+        kind, fid = media[0][0], media[0][1]
+        send = context.bot.send_photo if kind == "photo" else context.bot.send_video
+        sent.append(await send(chat_id, fid, caption=text if fits else None))
+    else:
+        group = []
+        for i, m in enumerate(media):
+            cls = InputMediaPhoto if m[0] == "photo" else InputMediaVideo
+            group.append(cls(m[1], caption=text) if (i == 0 and fits) else cls(m[1]))
+        sent.extend(await context.bot.send_media_group(chat_id, group))
+    if text and not fits:
+        sent.append(await context.bot.send_message(chat_id, text, disable_web_page_preview=True))
+    return sent
+
+
+def adapt_store(context, user_id) -> dict:
+    return context.bot_data.setdefault("adapt", {}).setdefault(user_id, {})
+
+
+async def clear_adapt_messages(context, chat_id, st: dict):
+    for mid in list(st.get("preview_ids") or []) + ([st["prompt_id"]] if st.get("prompt_id") else []):
+        try:
+            await context.bot.delete_message(chat_id, mid)
+        except Exception:
+            pass
+    st["preview_ids"], st["prompt_id"] = [], None
+
+
+async def start_adapt(context, chat_id, user_id, listing):
+    if not listing:
+        await context.bot.send_message(
+            chat_id, "Спершу надішліть мені оголошення (фото й текст) — або опублікуйте його, "
+                     "і тоді я зможу адаптувати його під іншу групу.")
+        return
+    if not get_api_key(context):
+        await context.bot.send_message(chat_id, "Для адаптації потрібен ключ Claude API — див. /format")
+        return
+    st = adapt_store(context, user_id)
+    st.clear()
+    st.update({"source": listing, "awaiting": "rules"})
+    n = len(listing["media"])
+    await context.bot.send_message(
+        chat_id,
+        "🎯 <b>Адаптація під правила групи</b>\n"
+        f"Оголошення: {n} фото, текст {len(listing['text'])} симв.\n\n"
+        "Вставте сюди <b>правила групи</b> одним повідомленням — я перепишу оголошення під них.\n"
+        "Скасувати: /cancel",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def show_adapted(context, chat_id, user_id):
+    st = adapt_store(context, user_id)
+    await clear_adapt_messages(context, chat_id, st)
+    res = st["result"]
+    media = st["source"]["media"]
+    if res.get("max_photos"):
+        media = media[:max(1, res["max_photos"])]
+    st["media"] = media
+    try:
+        sent = await send_plain_post(context, chat_id, media, res["text"])
+        st["preview_ids"] = [m.message_id for m in sent]
+    except Exception as e:
+        logger.warning("adapt preview: %s", e)
+
+    lines = ["🎯 <b>Адаптовано під правила групи</b> ☝️" + (" (ваш текст)" if st.get("edited") else "")]
+    if res.get("notes"):
+        lines.append("")
+        lines += ["• " + html.escape(n) for n in res["notes"][:8]]
+    if media and len(res["text"]) > CAPTION_LIMIT:
+        lines.append(f"\nℹ️ Текст довший за 1024 симв., тож у Telegram піде окремим повідомленням під фото.")
+    lines.append("")
+    lines.append("Виправити текст — «Відповісти» на нього і надіслати свою версію.")
+    lines.append("Для Facebook / WhatsApp — натисніть «📋 Тільки текст» і скопіюйте.")
+
+    targets = context.bot_data["state"].get("adapt_targets", [])
+    rows = [[InlineKeyboardButton("📤 Опублікувати в Telegram-групу", callback_data="ad:pub")]]
+    for i, t in enumerate(targets[:4]):
+        rows.append([InlineKeyboardButton(f"📤 В {t['title']}"[:60], callback_data=f"ad:tg:{i}")])
+    rows.append([
+        InlineKeyboardButton("📋 Тільки текст", callback_data="ad:text"),
+        InlineKeyboardButton("🔁 Інші правила", callback_data="ad:again"),
+    ])
+    rows.append([InlineKeyboardButton("✖️ Закрити", callback_data="ad:close")])
+    m = await context.bot.send_message(chat_id, "\n".join(lines), parse_mode=ParseMode.HTML,
+                                       reply_markup=InlineKeyboardMarkup(rows))
+    st["prompt_id"] = m.message_id
+
+
+async def publish_adapted(context, chat_id, user_id, target):
+    """target — @username або числовий id групи."""
+    st = adapt_store(context, user_id)
+    if not st.get("result"):
+        await context.bot.send_message(chat_id, "Ця адаптація вже неактуальна — почніть заново /adapt")
+        return
+    try:
+        chat = await context.bot.get_chat(target)
+        sent = await send_plain_post(context, chat.id, st.get("media", []), st["result"]["text"])
+    except Exception as e:
+        await context.bot.send_message(
+            chat_id,
+            f"⚠️ Не вдалося опублікувати в {target}: {str(e)[:150]}\n\n"
+            "Щоб бот міг публікувати в чужій групі, його треба туди додати (попросіть адміна групи, "
+            "якщо це не ваша група) і дозволити писати повідомлення. "
+            "Або натисніть «📋 Тільки текст» і опублікуйте вручну.",
+        )
+        return
+    title = chat.title or str(target)
+    targets = context.bot_data["state"].setdefault("adapt_targets", [])
+    targets[:] = [t for t in targets if t["id"] != chat.id]
+    targets.insert(0, {"id": chat.id, "title": title, "username": chat.username})
+    del targets[5:]
+    await save_state(context)
+    link = f"https://t.me/{chat.username}/{sent[0].message_id}" if chat.username else ""
+    await clear_adapt_messages(context, chat_id, st)
+    st.clear()
+    await context.bot.send_message(
+        chat_id, f"✅ Опубліковано в «{title}»" + (f": {link}" if link else ""),
+        disable_web_page_preview=True,
+    )
+
+
+async def handle_adapt_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Повертає True, якщо повідомлення стосувалося адаптації і вже оброблене."""
+    msg = update.effective_message
+    uid = update.effective_user.id
+    st = context.bot_data.get("adapt", {}).get(uid)
+    if not st:
+        return False
+    text = (msg.text or "").strip()
+    reply_to = msg.reply_to_message.message_id if msg.reply_to_message else None
+
+    # Ручна правка адаптованого тексту
+    if text and reply_to and st.get("result") and (reply_to in (st.get("preview_ids") or []) or reply_to == st.get("prompt_id")):
+        st["result"]["text"] = text
+        st["edited"] = True
+        await show_adapted(context, msg.chat_id, uid)
+        return True
+
+    if st.get("awaiting") == "rules" and text:
+        st["awaiting"] = None
+        st["rules"] = text
+        await context.bot.send_chat_action(msg.chat_id, "typing")
+        try:
+            st["result"] = await adapt_listing(context, st["source"]["text"], text)
+        except Exception as e:
+            st["awaiting"] = "rules"
+            await msg.reply_text(f"⚠️ Не вдалося адаптувати: {str(e)[:200]}\nСпробуйте надіслати правила ще раз.")
+            return True
+        st["edited"] = False
+        await show_adapted(context, msg.chat_id, uid)
+        return True
+
+    if st.get("awaiting") == "target" and text:
+        m = TARGET_RE.search(text)
+        if not m:
+            await msg.reply_text("Не бачу посилання на групу. Надішліть, наприклад, @назва_групи або https://t.me/назва_групи")
+            return True
+        st["awaiting"] = None
+        target = "@" + m.group(1) if m.group(1) else int(m.group(2))
+        await publish_adapted(context, msg.chat_id, uid, target)
+        return True
+    return False
+
+
+async def on_adapt_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        await query.answer("Немає доступу", show_alert=True)
+        return
+    chat_id = query.message.chat_id
+    data = query.data
+    if data == "ad:draft":
+        await query.answer()
+        await start_adapt(context, chat_id, uid, draft_as_listing(context.bot_data.get("drafts", {}).get(uid)))
+        return
+    if data == "ad:last":
+        await query.answer()
+        await start_adapt(context, chat_id, uid, context.bot_data["state"].get("last_listing"))
+        return
+
+    st = context.bot_data.get("adapt", {}).get(uid)
+    if not st or not st.get("result"):
+        await query.answer("Ця адаптація вже неактуальна", show_alert=True)
+        return
+    if data == "ad:text":
+        await query.answer()
+        await context.bot.send_message(chat_id, st["result"]["text"], disable_web_page_preview=True)
+    elif data == "ad:again":
+        await query.answer()
+        await clear_adapt_messages(context, chat_id, st)
+        st.update({"awaiting": "rules", "result": None, "edited": False})
+        await context.bot.send_message(chat_id, "Надішліть правила іншої групи — адаптую те саме оголошення під них.")
+    elif data == "ad:pub":
+        await query.answer()
+        st["awaiting"] = "target"
+        await context.bot.send_message(
+            chat_id, "Надішліть посилання на Telegram-групу: @назва_групи або https://t.me/назва_групи\n"
+                     "(бот має бути учасником цієї групи з правом писати)")
+    elif data.startswith("ad:tg:"):
+        targets = context.bot_data["state"].get("adapt_targets", [])
+        i = int(data.rsplit(":", 1)[1])
+        if i >= len(targets):
+            await query.answer("Групу не знайдено", show_alert=True)
+            return
+        await query.answer("Публікую…")
+        await publish_adapted(context, chat_id, uid, targets[i]["id"])
+    elif data == "ad:close":
+        await query.answer()
+        await clear_adapt_messages(context, chat_id, st)
+        context.bot_data.get("adapt", {}).pop(uid, None)
 
 
 # ── Щотижнева перевірка списку ───────────────────────────────────────────────
@@ -893,6 +1191,7 @@ HELP = (
     "Команди:\n"
     "/list — список об'єктів\n"
     "/remove 2842 — прибрати об'єкт зі списку (номер поста або посилання)\n"
+    "/adapt — адаптувати останнє оголошення під правила іншої групи\n"
     "/review — перевірити список: що вже здано/продано (бот і сам нагадує раз на тиждень)\n"
     "/index — створити закріплений список у групі\n"
     "/format — переписування під ваш шаблон (будь-яка мова → українська)\n"
@@ -1005,7 +1304,16 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @admin_only
+async def cmd_adapt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    listing = draft_as_listing(context.bot_data.get("drafts", {}).get(uid)) \
+        or context.bot_data["state"].get("last_listing")
+    await start_adapt(context, update.effective_chat.id, uid, listing)
+
+
+@admin_only
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.bot_data.get("adapt", {}).pop(update.effective_user.id, None)
     drop_draft(context, update.effective_user.id)
     await update.effective_message.reply_text("Чернетку скасовано.")
 
@@ -1104,6 +1412,8 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("resettemplate", cmd_resettemplate, filters=private))
     app.add_handler(TypeHandler(Update, maybe_weekly_review), group=-1)
     app.add_handler(CommandHandler("review", cmd_review, filters=private))
+    app.add_handler(CommandHandler("adapt", cmd_adapt, filters=private))
+    app.add_handler(CallbackQueryHandler(on_adapt_button, pattern=r"^ad:"))
     app.add_handler(CallbackQueryHandler(on_review_button, pattern=r"^(rm:\d+|review_done)$"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(
