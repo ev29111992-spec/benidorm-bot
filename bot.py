@@ -502,6 +502,137 @@ async def clear_draft_messages(context, chat_id, draft):
     draft["preview_ids"], draft["prompt_id"] = [], None
 
 
+def media_ids(draft) -> list:
+    """Короткі номери для кожного фото (щоб кнопки знали, яке саме фото)."""
+    ids = draft.setdefault("ids", [])
+    while len(ids) < len(draft["media"]):
+        draft["next_id"] = draft.get("next_id", 0) + 1
+        ids.append(draft["next_id"])
+    del ids[len(draft["media"]):]
+    return ids
+
+
+def add_media(draft, kind, file_id, unique_id):
+    if unique_id in draft["seen"]:
+        return
+    draft["seen"].add(unique_id)
+    ids = media_ids(draft)
+    rid = draft.get("replace_id")
+    if rid is not None and rid in ids:
+        # «Замінити» конкретне фото: ставимо нове на його місце
+        i = ids.index(rid)
+        draft["media"][i] = (kind, file_id)
+        draft["next_id"] = draft.get("next_id", 0) + 1
+        ids[i] = draft["next_id"]
+        draft["replace_id"] = None
+        draft["photo_mode"] = "add"
+        return
+    draft["media"].append((kind, file_id))
+    media_ids(draft)
+
+
+async def clear_manage_messages(context, chat_id, draft):
+    for mid in draft.get("manage_ids") or []:
+        try:
+            await context.bot.delete_message(chat_id, mid)
+        except Exception:
+            pass
+    draft["manage_ids"] = []
+
+
+def photo_buttons(pid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("❌ Видалити", callback_data=f"ph:del:{pid}"),
+        InlineKeyboardButton("🔄 Замінити", callback_data=f"ph:rep:{pid}"),
+        InlineKeyboardButton("⭐ Першим", callback_data=f"ph:top:{pid}"),
+    ]])
+
+
+async def show_photo_manager(context, chat_id, draft):
+    """Показує фото по одному, під кожним — кнопки."""
+    await clear_draft_messages(context, chat_id, draft)
+    await clear_manage_messages(context, chat_id, draft)
+    ids = media_ids(draft)
+    sent = []
+    for n, ((kind, fid), pid) in enumerate(zip(draft["media"], ids), start=1):
+        send = context.bot.send_photo if kind == "photo" else context.bot.send_video
+        try:
+            m = await send(chat_id, fid, caption=f"Фото {n}" + (" — обкладинка" if n == 1 else ""),
+                           reply_markup=photo_buttons(pid))
+            sent.append(m.message_id)
+        except Exception as e:
+            logger.warning("photo manager: %s", e)
+    m = await context.bot.send_message(
+        chat_id,
+        f"🖼 Фото: {len(draft['media'])}" + (" (у пост підуть перші 10)" if len(draft["media"]) > 10 else "")
+        + "\nПід кожним фото — кнопки. Перше фото буде обкладинкою поста.\nКоли закінчите — «Готово».",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Готово", callback_data="ph:done")]]),
+    )
+    sent.append(m.message_id)
+    draft["manage_ids"] = sent
+
+
+def schedule_draft(context, chat_id, user_id, delay=0):
+    for job in context.job_queue.get_jobs_by_name(f"draft_{user_id}"):
+        job.schedule_removal()
+    context.job_queue.run_once(show_draft_prompt, delay, chat_id=chat_id, user_id=user_id,
+                               name=f"draft_{user_id}")
+
+
+async def on_photo_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        await query.answer("Немає доступу", show_alert=True)
+        return
+    chat_id = query.message.chat_id
+    draft = context.bot_data.get("drafts", {}).get(uid)
+    if not draft:
+        await query.answer("Ця чернетка вже неактуальна", show_alert=True)
+        return
+    parts = query.data.split(":")
+    action = parts[1]
+    if action == "manage":
+        await query.answer()
+        if not draft["media"]:
+            await context.bot.send_message(chat_id, "У чернетці ще немає фото.")
+            return
+        await show_photo_manager(context, chat_id, draft)
+        return
+    if action == "done":
+        await query.answer()
+        await clear_manage_messages(context, chat_id, draft)
+        schedule_draft(context, chat_id, uid)
+        return
+
+    pid = int(parts[2])
+    ids = media_ids(draft)
+    if pid not in ids:
+        await query.answer("Цього фото вже немає", show_alert=True)
+        return
+    i = ids.index(pid)
+    if action == "del":
+        draft["media"].pop(i)
+        ids.pop(i)
+        await query.answer(f"Фото {i + 1} видалено")
+        if draft["media"]:
+            await show_photo_manager(context, chat_id, draft)  # оновлюємо нумерацію
+        else:
+            await clear_manage_messages(context, chat_id, draft)
+            await context.bot.send_message(chat_id, "Усі фото видалено. Надішліть нові фото — я додам їх до оголошення.")
+            draft["photo_mode"] = "add"
+    elif action == "top":
+        draft["media"].insert(0, draft["media"].pop(i))
+        ids.insert(0, ids.pop(i))
+        await query.answer("Тепер це фото — перше (обкладинка)")
+        await show_photo_manager(context, chat_id, draft)
+    elif action == "rep":
+        draft["replace_id"] = pid
+        draft["photo_mode"] = "replace_one"
+        await query.answer()
+        await context.bot.send_message(chat_id, f"🔄 Надішліть одне нове фото — воно стане на місце фото {i + 1}.")
+
+
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
@@ -524,7 +655,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     is_media = bool(msg.photo or msg.video)
     if draft.get("photo_mode") == "replace" and is_media:
         # «Замінити фото»: перше нове фото прибирає старі, далі — додаємо
-        draft["media"], draft["seen"] = [], set()
+        draft["media"], draft["seen"], draft["ids"] = [], set(), []
         draft["photo_mode"] = "add"
     if (draft.get("prompt_id") and not is_edit_reply and not draft.get("photo_mode")
             and now - draft["last_ts"] > NEW_DRAFT_AFTER_SECONDS):
@@ -534,15 +665,9 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     draft["last_ts"] = now
 
     if msg.photo:
-        uid = msg.photo[-1].file_unique_id
-        if uid not in draft["seen"]:
-            draft["seen"].add(uid)
-            draft["media"].append(("photo", msg.photo[-1].file_id))
+        add_media(draft, "photo", msg.photo[-1].file_id, msg.photo[-1].file_unique_id)
     elif msg.video:
-        uid = msg.video.file_unique_id
-        if uid not in draft["seen"]:
-            draft["seen"].add(uid)
-            draft["media"].append(("video", msg.video.file_id))
+        add_media(draft, "video", msg.video.file_id, msg.video.file_unique_id)
 
     text_html = msg.caption_html if (msg.photo or msg.video) else msg.text_html
     text_plain = msg.caption if (msg.photo or msg.video) else msg.text
@@ -572,7 +697,9 @@ async def show_draft_prompt(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     draft = get_draft(context, job.user_id)
     draft["photo_mode"] = None
+    draft["replace_id"] = None
     await clear_draft_messages(context, job.chat_id, draft)
+    await clear_manage_messages(context, job.chat_id, draft)
 
     format_note = None
     if draft["plain"] and not draft.get("locked") and not draft.get("final"):
@@ -630,7 +757,9 @@ async def show_draft_prompt(context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("❌ Скасувати", callback_data="cancel"),
     ], [
         InlineKeyboardButton("➕ Додати фото", callback_data="photos_add"),
-        InlineKeyboardButton("🔄 Замінити фото", callback_data="photos_replace"),
+        InlineKeyboardButton("🔄 Замінити всі фото", callback_data="photos_replace"),
+    ], [
+        InlineKeyboardButton("🖼 Видалити / замінити окреме фото", callback_data="ph:manage"),
     ], [
         InlineKeyboardButton("🎯 Адаптувати під правила іншої групи", callback_data="ad:draft"),
     ]]
@@ -1414,6 +1543,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("review", cmd_review, filters=private))
     app.add_handler(CommandHandler("adapt", cmd_adapt, filters=private))
     app.add_handler(CallbackQueryHandler(on_adapt_button, pattern=r"^ad:"))
+    app.add_handler(CallbackQueryHandler(on_photo_button, pattern=r"^ph:"))
     app.add_handler(CallbackQueryHandler(on_review_button, pattern=r"^(rm:\d+|review_done)$"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(
